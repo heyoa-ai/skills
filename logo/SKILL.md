@@ -13,7 +13,7 @@ Three different ideas, drawn once, corrected once, shown on one sheet. The scrip
 ## 1. Set up (one command)
 
 ```bash
-rm -rf logo-work && mkdir logo-work && cd logo-work && cp <this folder>/*.py . && python3 -m pip install -q fonttools resvg_py pillow && cat kit.py | head -16 && cat example.py
+rm -rf logo-work && mkdir logo-work && cd logo-work && cp <this folder>/*.py . && python3 -m pip install -q fonttools resvg_py pillow skia-pathops && cat kit.py | head -16 && cat example.py
 ```
 
 `kit.py` draws, `sheet.py` lays out and exports, `example.py` is a finished run for another business. Read these two outputs and nothing else.
@@ -41,11 +41,11 @@ How to draw things that work:
 - **Buildings, tools, cups, boats**: 2 to 4 plain blocks from the side, no perspective.
 - **Animals, people, hands**: avoid, unless a profile of 3 to 5 shapes does it.
 - **Letter as object**: `text("J", ...)` large, then cover or extend one part with a shape in the same thickness.
-- **A hole**: draw it as part of the shape (`ring`, `arc_band`), or leave a gap. White on top of black is not a hole.
+- **A hole**: `cut(circle(0,0,50), leaf(...), stroke(...))` takes shapes out cleanly, also where they overlap. `ring` and `arc_band` have theirs already. White on top of black is not a hole.
 - The two things in one shape must both be recognised without the caption. If only you can see the second one, draw the first one well.
-- An app icon is the mark on its `colour` tile, which the sheet draws. Never cut a letter out of a block yourself: overlapping strokes leave holes.
+- An app icon is the mark on its `colour` tile, which the sheet draws.
 - Every gap and every thin part is at least 1/20 of the height of the mark. Same thickness everywhere. Angles from 0, 15, 30, 45, 60, 90.
-- Words in a seal: the outer ring is about 1.35 × the radius of the words. Keep the top line under 14 letters.
+- Words in a seal: the outer ring is about 1.35 × the radius of the words, and the ring line never touches them. Keep the top line under 14 letters.
 
 `sheet()` shows each concept large, with its lockup, at 64, 32 and 16 px, and white on one brand `colour` that you choose for each. It writes `logos/concepts.png` and an SVG for each mark, letters already as shapes.
 

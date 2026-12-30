@@ -8,6 +8,7 @@ Needs fonttools (pip install fonttools). Angles in degrees, y grows downwards.
   leaf(length,width,sharp=.5) half_leaf(length,width) drop(length,width) arc_band(cx,cy,r,thick,a0,a1) star(n,r1,r2)
   move(d,x,y) turn(d,angle,cx=0,cy=0) scale(d,k,ky=None) flip(d,cx=0)   move, turn, resize, mirror
   fan(d,n,a0,a1) around(d,n)  copies turned evenly;  row(d,n,dx,dy)  copies in a row
+  cut(d,hole1,hole2,...)  the shape with other shapes taken out (pip install skia-pathops)
   box(d) -> x0,y0,x1,y1    fit(d,w,h,cx=0,cy=0) scaled into a box and centred    join(d1,d2,...)
 """
 import math, os, re, urllib.request
@@ -118,7 +119,11 @@ def arc_text(s, family, weight=700, size=20, r=100, side="top", tracking=2, ital
 
 f_ = lambda v: f"{v:.2f}".rstrip("0").rstrip(".")
 def join(*d): return " ".join(x if isinstance(x, str) else join(*x) for x in d if x)
-def poly(p): return "M" + "L".join(f"{f_(x)} {f_(y)}" for x, y in p) + "Z"
+def poly(p):
+    # Every shape runs clockwise. Two shapes that run opposite ways would leave a hole where they overlap.
+    p = list(p)
+    if sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(p, p[1:] + p[:1])) < 0: p.reverse()
+    return "M" + "L".join(f"{f_(x)} {f_(y)}" for x, y in p) + "Z"
 def rect(x, y, w, h, r=0):
     if not r: return poly([(x, y), (x + w, y), (x + w, y + h), (x, y + h)])
     r = min(r, w / 2, h / 2); c = r * .4477
@@ -153,19 +158,30 @@ def leaf(length, width, sharp=.5):
     return f"M0 0C{f_(-w)} {f_(-a)} {f_(-w)} {f_(a-length)} 0 {f_(-length)}C{f_(w)} {f_(a-length)} {f_(w)} {f_(-a)} 0 0Z"
 def half_leaf(length, width):
     a, w = length * .25, width * 1.33
-    return f"M0 0C{f_(w)} {f_(-a)} {f_(w)} {f_(a-length)} 0 {f_(-length)}Z"
+    return f"M0 {f_(-length)}C{f_(w)} {f_(a-length)} {f_(w)} {f_(-a)} 0 0Z"
 def drop(length, width):
     r = width / 2; k = r * 1.3333
     return f"M0 {f_(-length)}C{f_(r*.25)} {f_(-length*.7)} {f_(r)} {f_(-r*1.7)} {f_(r)} {f_(-r)}C{f_(r)} {f_(r-k*.75-r*.25)} {f_(r*.55)} 0 0 0C{f_(-r*.55)} 0 {f_(-r)} {f_(r-k*.75-r*.25)} {f_(-r)} {f_(-r)}C{f_(-r)} {f_(-r*1.7)} {f_(-r*.25)} {f_(-length*.7)} 0 {f_(-length)}Z"
 def star(n, r1, r2): return poly([((r1 if i % 2 == 0 else r2) * math.sin(math.pi * i / n), -(r1 if i % 2 == 0 else r2) * math.cos(math.pi * i / n)) for i in range(2 * n)])
 def move(d, x, y=0): return _transform(d, (1, 0, 0, 1, x, y))
-def scale(d, k, ky=None): return _transform(d, (k, 0, 0, k if ky is None else ky, 0, 0))
-def flip(d, cx=0): return _transform(d, (-1, 0, 0, 1, 2 * cx, 0))
+def scale(d, k, ky=None):
+    ky = k if ky is None else ky; d = _transform(d, (k, 0, 0, ky, 0, 0))
+    return _back(d) if k * ky < 0 else d
+def flip(d, cx=0): return _back(_transform(d, (-1, 0, 0, 1, 2 * cx, 0)))
 def turn(d, a, cx=0, cy=0):
     c, s = math.cos(math.radians(a)), math.sin(math.radians(a))
     return _transform(d, (c, s, -s, c, cx - cx * c + cy * s, cy - cx * s - cy * c))
 def fan(d, n, a0, a1): return join(*[turn(d, a0 + (a1 - a0) * i / max(1, n - 1)) for i in range(n)])
 def around(d, n): return join(*[turn(d, 360 * i / n) for i in range(n)])
+def cut(d, *holes):
+    """The shape with the other shapes taken out of it, clean where the holes overlap each other."""
+    try: import pathops
+    except ImportError: raise SystemExit("cut needs one more package: pip install skia-pathops")
+    a, b, out = pathops.Path(), pathops.Path(), pathops.Path()
+    parse_path(d, a.getPen(glyphSet=None)); parse_path(join(*holes), b.getPen(glyphSet=None))
+    pathops.op(a, b, pathops.PathOp.DIFFERENCE, fix_winding=True).draw(out.getPen(glyphSet=None))
+    pen = SVGPathPen(None, ntos=f_); out.draw(pen); d = pen.getCommands()
+    return d
 def row(d, n, dx, dy=0): return join(*[move(d, dx * i, dy * i) for i in range(n)])
 def box(d):
     pen = BoundsPen(None); parse_path(d, pen); return pen.bounds or (0, 0, 0, 0)

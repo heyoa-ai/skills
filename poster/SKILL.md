@@ -13,7 +13,7 @@ One idea, drawn once, corrected once. The scripts handle fonts, print texture, f
 ## 1. Set up (one command)
 
 ```bash
-rm -rf poster-work && mkdir poster-work && cd poster-work && cp <this folder>/*.py . && python3 -m pip install -q fonttools resvg_py pillow && head -16 kit.py && head -22 poster.py && cat example.py
+rm -rf poster-work && mkdir poster-work && cd poster-work && cp <this folder>/*.py . && python3 -m pip install -q fonttools resvg_py pillow skia-pathops && head -16 kit.py && head -22 poster.py && cat example.py
 ```
 
 Read this output and nothing else.
