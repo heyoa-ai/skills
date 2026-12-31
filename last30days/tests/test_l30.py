@@ -223,9 +223,9 @@ class Research(Case):
         with mock.patch.object(l30, 'SOURCE_LIMIT', 2):
             code, out = self.call('run', '话题', '--lang', 'zh', '--sources', 'hackernews,reddit,v2ex,juejin,github,weibo,zhihu,bilibili,youtube,tiktok,x,amazon')
         self.assertEqual(code, 0, out)
-        for row in ('| Hacker News | 已查 | 1 | — |', '| Reddit | 需 Key | 0 | 第一版不查，待安全加密密钥库上线后支持 |', '| V2EX | 被限流 | 0 | 平台限制了访问次数 (429)，不代表没有讨论 |', '| 掘金 | 超时 | 0 |',
+        for row in ('| Hacker News | 已查 | 1 | — |', '| Reddit | 需 Key | 0 | 未搜索。可在工作台添加自己的 ScrapeCreators Key，不要发到对话里 |', '| V2EX | 被限流 | 0 | 平台限制了访问次数 (429)，不代表没有讨论 |', '| 掘金 | 超时 | 0 |',
                     '| GitHub | 未能访问 | 0 | 这次没有取到内容，不代表没有讨论 |', '| 微博 | 未能访问 | 0 | 平台拒绝了访问，不代表没有讨论 |', '| 知乎 | 未设置 | 0 |', '| B 站 | 未能访问 | 0 | 平台拒绝了访问',
-                    '| YouTube | 已查 | 0 | 没有找到相关内容 |', '| TikTok | 需 Key | 0 | 第一版不查，待安全加密密钥库上线后支持 |', '| X | 需 Key |', '| Amazon | 需 Key |'):
+                    '| YouTube | 已查 | 0 | 没有找到相关内容 |', '| TikTok | 需 Key | 0 | 未搜索。可在', '| X | 需 Key | 0 | 未搜索，HEYOA 还不支持这个平台 |', '| Amazon | 需 Key | 0 | 未搜索'):
             self.assertIn(row, out)
 
     def test_the_whole_run_has_a_limit(self):
@@ -295,10 +295,11 @@ class Keys(Case):
             out = self.call('run', 'x', '--lang', 'en', '--sources', ','.join(l30.NAMES))[1] + self.call('status')[1]
         asked = {one['argv'][one['argv'].index('--search') + 1] for one in self.seen() if '--search' in one['argv']}
         self.assertEqual(asked, set(l30.NAMES) - {'reddit', 'tiktok', 'instagram', 'x', 'amazon'})
-        self.assertEqual(out.count('| Needs a key | 0 | Not searched in this first version. To be supported once the encrypted key vault is live |'), 5)
+        self.assertEqual(out.count('| Needs a key | 0 | Not searched. You can add your own ScrapeCreators key in the Workbench, never in the chat |'), 3)
+        self.assertEqual(out.count('| Needs a key | 0 | Not searched. HEYOA does not support this site yet |'), 2)
         for one in self.seen():
             text = json.dumps(one)
-            for word in ('planted', 'platform-key', 'container-key', 'chrome', '_API_KEY', '_TOKEN'): self.assertNotIn(word, text)
+            for word in ('planted', 'platform-key', 'container-key', 'chrome', '_API_KEY', '_TOKEN', 'SCRAPECREATORS', 'heyoa-managed'): self.assertNotIn(word, text)
             self.assertEqual([one['env'][k] for k in ('LAST30DAYS_ENGINE', 'FROM_BROWSER', 'LAST30DAYS_CONFIG_DIR', 'LAST30DAYS_TRUST_PROJECT_CONFIG')], ['python', 'off', '', '0'])
             self.assertIn('--no-browser-cookies', one['argv']) if '--search' in one['argv'] else None
             self.assertNotEqual(one['env']['HOME'], str(self.user))
@@ -319,12 +320,158 @@ class Keys(Case):
     def test_the_guide_never_asks_for_a_key(self):
         guide = (HERE.parent / 'SKILL.md').read_text()
         self.assertIn('Never ask the user for an API key', guide); self.assertIn('revoke it at the provider', guide)
+        for words in ('action=list', 'action=request, service=scrapecreators', 'action=open, service=scrapecreators', 'Settings, Connected accounts, Data service keys', '15 minutes'): self.assertIn(words, guide)
+        self.assertNotIn('required_environment_variables', guide)
         for word in ('l30.py key', 'their own key', 'SCRAPECREATORS', 'X_BEARER', 'TREG', 'visible in this chat'): self.assertNotIn(word, guide)
 
     def test_there_is_no_key_in_the_files(self):
         import re
         for name in ('l30.py', 'SKILL.md'):
             self.assertIsNone(re.search(r'(?i)(sk-|ghp_|xai-|AAAA)[a-z0-9]{12,}|_(KEY|TOKEN)\s*=\s*["\'][^"\']{8,}', (HERE.parent / name).read_text()))
+
+
+class Heyoa(http.server.BaseHTTPRequestHandler):
+    """A stand-in for HEYOA's gateway: /ai/keys/use/scrapecreators/<path>, with the ticket in x-heyoa-ticket."""
+    seen, answers = [], {}
+    def do_GET(self):
+        self.seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+        status, more, body = self.answers.get(self.path.partition('?')[0].removeprefix('/ai/keys/use/scrapecreators'), (200, {}, b'{"success": true}'))
+        self.send_response(status)
+        for name, value in {'Content-Length': str(len(body)), **more}.items(): self.send_header(name, value)
+        self.end_headers(); self.wfile.write(body)
+    def log_message(self, *_): pass
+
+def refused(status, code, error='No'): return status, {}, json.dumps({'error': error, 'code': code}).encode()
+
+
+class OwnKey(Case):
+    TICKET = 'hkt_Test-ticket_0123456789abcdefghijklmnopqrstuv'
+
+    def setUp(self):
+        super().setUp()
+        self.gateway = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Heyoa)
+        threading.Thread(target=self.gateway.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
+        self.addCleanup(self.gateway.server_close); self.addCleanup(self.gateway.shutdown)
+        self.access = f'http://127.0.0.1:{self.gateway.server_port}/ai/keys/use/scrapecreators#{self.TICKET}'
+        Heyoa.seen, Heyoa.answers = [], {}
+
+    def get(self, base, path, **headers):
+        import urllib.error, urllib.request
+        try:
+            with urllib.request.urlopen(urllib.request.Request(base + path, headers=headers), timeout=10) as answer: return answer.status, dict(answer.headers), answer.read()
+        except urllib.error.HTTPError as error:
+            with error: return error.code, dict(error.headers), error.read()
+
+    def closed(self, base):
+        import socket
+        with socket.socket() as s: return s.connect_ex(('127.0.0.1', int(base.rsplit(':', 1)[1]))) != 0
+
+    def children(self):
+        return [json.loads(p.read_text()) for p in self.place.own.glob('env-*.json')]
+
+    def test_the_forwarder_hands_on_the_request_and_the_answer_unchanged(self):
+        body = '{"posts": ["\u4e2d\u6587 &"], "n":  1}'.encode()
+        Heyoa.answers = {'/v1/reddit/search': (200, {'x-secret': 'no'}, body), '/v1/tiktok/search/keyword': (429, {'Retry-After': '17'}, b'{"message":"slow"}'),
+                         '/v1/reddit/post/comments': (500, {}, b'{"message":"broken"}')}
+        with l30.Gateway(self.access) as gateway:
+            base = gateway.environment['SCRAPECREATORS_BASE_URL']
+            self.assertRegex(base, r'^http://127\.0\.0\.1:\d+$')
+            path = '/v1/reddit/search?query=a%20b+c%26d&sort=new&after=%E4%B8%AD'
+            status, headers, got = self.get(base, path, **{'x-api-key': 'heyoa-managed', 'Authorization': 'Bearer heyoa-managed', 'Cookie': 'a=b', 'User-Agent': 'engine'})
+            self.assertEqual((status, got), (200, body)); self.assertNotIn('x-secret', headers)
+            self.assertEqual(Heyoa.seen[0][0], '/ai/keys/use/scrapecreators' + path)
+            self.assertEqual({k: v for k, v in Heyoa.seen[0][1].items() if k not in ('host', 'accept-encoding')}, {'x-heyoa-ticket': self.TICKET, 'accept': 'application/json'})
+            status, headers, got = self.get(base, '/v1/tiktok/search/keyword?query=x')
+            self.assertEqual((status, headers['retry-after'], got), (429, '17', b'{"message":"slow"}'))
+            self.assertEqual(self.get(base, '/v1/reddit/post/comments')[0::2], (500, b'{"message":"broken"}'))
+            self.assertEqual(gateway.trouble, {}); self.assertEqual(gateway.count, 3)
+        self.assertTrue(self.closed(base))
+
+    def test_refusals_come_through_and_are_understood(self):
+        cases = {'ticket': refused(401, 'ticket'), 'auth': refused(422, 'auth'), 'not_found': refused(404, 'not_found'), 'daily': refused(429, 'limit', "Today's limit of 300 requests is used up"),
+                 'credits': (402, {}, b'{"message":"no credits"}'), '': refused(400, 'invalid'), ' ': refused(422, 'refused'), '  ': refused(429, 'limit', 'Too many requests at once'), '   ': (404, {}, b'{"message":"none"}')}
+        for why, answer in cases.items():
+            for path, source in (('/v1/reddit/search', 'reddit'), ('/v3/tiktok/profile/videos', 'tiktok'), ('/v2/instagram/reels/search', 'instagram'), ('/v1/google/search', 'instagram')):
+                with self.subTest(why, path=path), l30.Gateway(self.access) as gateway:
+                    Heyoa.answers = {path: answer}
+                    self.assertEqual(self.get(gateway.environment['SCRAPECREATORS_BASE_URL'], path + '?q=1')[0::2], (answer[0], answer[2]))
+                    self.assertEqual(gateway.trouble, {source: why} if why.strip() else {})
+        self.gateway.shutdown(); self.gateway.server_close()
+        with l30.Gateway(self.access) as gateway:
+            status, _, body = self.get(gateway.environment['SCRAPECREATORS_BASE_URL'], '/v1/reddit/search')
+            self.assertEqual((status, json.loads(body)['code']), (502, 'unavailable'))
+
+    def test_no_more_at_once_than_heyoa_allows(self):
+        now, most, lock = [0], [0], threading.Lock()
+        def slow(gateway, path):
+            with lock: now[0] += 1; most[0] = max(most[0], now[0])
+            time.sleep(.05)
+            with lock: now[0] -= 1
+            return 200, None, b'{}'
+        with mock.patch.object(l30.Gateway, 'ask', slow), l30.Gateway(self.access) as gateway:
+            threads = [threading.Thread(target=self.get, args=(gateway.environment['SCRAPECREATORS_BASE_URL'], '/v1/reddit/search')) for _ in range(20)]
+            for t in threads: t.start()
+            for t in threads: t.join()
+        self.assertEqual(most[0], 6)
+
+    def test_a_run_searches_the_three_sources_and_leaves_no_trace(self):
+        self.fake(reddit={'items': [post(1)], 'ask': '/v1/reddit/search?query=q'}, tiktok={'items': [post(2)]}, instagram={'items': [post(3)]}, hackernews={'items': [post(4)]})
+        out = self.call('run', '扫地机器人', '--kind', 'product', '--en', 'Roborock', '--en', 'Dreame', '--keys', self.access)[1]
+        for row in ('| Reddit | Searched | 1 | — |', '| TikTok | Searched | 1 | — |', '| Instagram | Searched | 1 | — |', '| Hacker News | Searched | 1 |', '| X | Needs a key | 0 | Not searched.', '| Amazon | Needs a key | 0 | Not searched.'): self.assertIn(row, out)
+        self.assertIn('ScrapeCreators key: 2.', out); self.assertNotIn('KEY:', out)
+        self.assertEqual([path for path, _ in Heyoa.seen], ['/ai/keys/use/scrapecreators/v1/reddit/search?query=q'] * 2)
+        self.assertTrue(all(h['x-heyoa-ticket'] == self.TICKET and 'heyoa-managed' not in json.dumps(h) for _, h in Heyoa.seen))
+        topics, bases = {}, set()
+        for child in self.children():
+            self.assertNotIn(self.TICKET, json.dumps(child)); self.assertNotIn('container-key', json.dumps(child))
+            if '--search' not in child['argv']: continue
+            source = child['argv'][child['argv'].index('--search') + 1]; topics.setdefault(source, set()).add(child['argv'][0])
+            self.assertEqual(child['env'].get('SCRAPECREATORS_API_KEY'), 'heyoa-managed' if source in l30.KEYED else None)
+            if source in l30.KEYED: bases.add(child['env']['SCRAPECREATORS_BASE_URL'])
+        self.assertEqual({s: topics[s] for s in l30.KEYED}, {s: {'Roborock', 'Dreame'} for s in l30.KEYED}); self.assertEqual(topics['hackernews'], {'扫地机器人'})
+        self.assertEqual(len(bases), 1); self.assertTrue(self.closed(bases.pop()))
+        self.finish('https://example.org/1')
+        for file in self.temp.rglob('*'):
+            if file.is_file() and 'env-' not in file.name:
+                data = file.read_bytes()
+                self.assertNotIn(self.TICKET.encode(), data, file)
+                if file.name not in ('l30.py', 'test_l30.py'): self.assertNotIn(b'heyoa-managed', data, file)
+        self.assertNotIn(self.TICKET, out); self.assertEqual(list(self.temp.rglob('*.env')) + list(self.temp.rglob('.env')), [])
+
+    def test_the_forwarder_closes_when_the_run_breaks(self):
+        opened = []
+        def crash(*a): opened.append(a[-1]['SCRAPECREATORS_BASE_URL']); raise RuntimeError('broken')
+        self.call('install')
+        with mock.patch.object(l30, 'ask_source', crash), self.assertRaises(RuntimeError): self.call('run', 'x', '--sources', 'reddit', '--keys', self.access)
+        self.assertTrue(opened and self.closed(opened[0]))
+
+    def test_trouble_with_the_key_is_told_once_and_not_repeated(self):
+        for answer, words, row in ((refused(401, 'ticket'), 'Call heyoa_keys (action=open', '| Reddit | 未能访问 | 0 | 临时访问已过期'), (refused(422, 'auth'), 'Settings, Connected accounts, Data service keys', '| Reddit | Key 已失效 | 0 |'),
+                                   ((402, {}, b'{}'), 'credits are used up', '| Reddit | 额度用完 | 0 |')):
+            with self.subTest(words):
+                Heyoa.seen, Heyoa.answers = [], {'/v1/reddit/search': answer}
+                self.fake(reddit={'state': 'auth-failed', 'ask': '/v1/reddit/search'}, hackernews={'items': [post(1)]})
+                with mock.patch.object(l30, 'AT_ONCE', 1): out = self.call('run', 'x', '--lang', 'zh', '--sources', 'reddit,hackernews', '--en', 'a', '--en', 'b', '--keys', self.access)[1]
+                self.assertEqual(out.count('KEY: '), 1); self.assertIn(words, out); self.assertIn(row, out); self.assertIn('| Hacker News | 已查 | 1 |', out)
+                self.assertEqual(len(Heyoa.seen), 1)
+
+    def test_only_the_address_from_heyoa_is_taken(self):
+        self.place.make(); before = sorted(self.temp.rglob('*')); secret = 'sc_live_0123456789abcdef'
+        for value in (secret, '', self.access.replace('#', '?'), self.access.split('#')[0], self.access.replace('scrapecreators', 'other'), self.access.replace('http:', 'file:'), 'http://a@b/ai/keys/use/scrapecreators#' + self.TICKET, f'https://api.scrapecreators.com/v1#{secret}'):
+            with self.subTest(value):
+                code, out = self.call('run', 'x', '--keys', value)
+                self.assertEqual(code, 1); self.assertIn('Nothing was saved', out)
+                self.assertNotIn(secret, out); self.assertNotIn(self.TICKET, out)
+        self.assertEqual(sorted(self.temp.rglob('*')), before)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit): self.call('run', 'x', '--key=' + secret)
+        self.assertNotIn(secret, err.getvalue())
+
+    def test_without_keys_no_forwarder_opens(self):
+        self.fake(hackernews={'items': [post(1)]})
+        with mock.patch.object(l30, 'Gateway', side_effect=AssertionError): out = self.call('run', 'x', '--kind', 'product')[1]
+        self.assertNotIn('Instagram', out); self.assertNotIn("owner's", out); self.assertEqual(out.count('| Needs a key |'), 4)
+        self.assertFalse([c for c in self.children() if any('SCRAPECREATORS' in k or k == 'LAST30DAYS_REDDIT_BACKEND' for k in c['env'])])
 
 
 if __name__ == '__main__':

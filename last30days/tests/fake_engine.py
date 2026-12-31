@@ -15,6 +15,12 @@ assert plan['subqueries'][0]['sources'] == [source]
 act = fake.get(source, {'state': 'no-results'})
 if act.get('hang'):
     time.sleep(60)
+if act.get('ask'):  # as last30days does, with the address and the key it was given
+    import urllib.request
+    try:
+        urllib.request.urlopen(urllib.request.Request(os.environ['SCRAPECREATORS_BASE_URL'] + act['ask'], headers={'x-api-key': os.environ['SCRAPECREATORS_API_KEY']}), timeout=20).read()
+    except OSError:
+        pass
 if act.get('crash'):
     sys.exit('Traceback: something broke')
 if act.get('off'):
