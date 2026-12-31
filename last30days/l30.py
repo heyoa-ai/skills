@@ -1,12 +1,12 @@
 #!/usr/local/bin/python3
 """Runs last30days (https://github.com/mvanhorn/last30days-skill, MIT) in HEYOA at one checked version.
 
-It never reads browser cookies, never signs up anywhere, and never sees or stores an API key. Reddit, TikTok and Instagram
-are searched only with --keys: a ticket for 15 minutes from heyoa_keys, with which HEYOA puts the owner's own key into each
-request. Every report ends with a table of what was searched and what was not.
+It never reads browser cookies, never signs up anywhere, and never sees or stores an API key. Reddit, TikTok, Instagram and X
+are searched only when HEYOA's launcher (heyoa_launch.py) started this: HEYOA then puts the owner's own keys into the requests.
+Every report ends with a table of what was searched and what was not.
 """
-import argparse, concurrent.futures, contextlib, datetime, fcntl, hashlib, http.client, http.server, io, json, os, re, shutil, signal
-import subprocess, sys, tarfile, tempfile, threading, time, urllib.request
+import argparse, concurrent.futures, contextlib, datetime, fcntl, hashlib, http.client, io, json, os, re, shutil, signal
+import subprocess, sys, tarfile, tempfile, time, urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,8 +20,9 @@ YTDLP = 'https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp'
 YTDLP_SHA256 = '64dc23fcd1838b1c085d20b4e60c63add7d8847f93348f58f28dc91ddf9a07cf'
 
 SOURCE_LIMIT = 60    # seconds for one source
-KEYED_LIMIT = 90     # for one that spends the owner's credits: stopping it early would waste them
+KEYED_LIMIT = 100    # for one that spends the owner's credits: stopping it early would waste them
 RUN_LIMIT = 150      # seconds for all of them: the terminal stops a command at 180
+LAUNCHED_LIMIT = 140 # the launcher stops at 170
 AT_ONCE = 3
 ENOUGH_ITEMS, ENOUGH_SOURCES = 5, 2
 
@@ -29,12 +30,10 @@ NAMES = {'hackernews': 'Hacker News', 'github': 'GitHub', 'v2ex': 'V2EX', 'jueji
          'youtube': 'YouTube', 'reddit': 'Reddit', 'weibo': ('Weibo', '微博'), 'zhihu': ('Zhihu', '知乎'), 'tiktok': 'TikTok',
          'instagram': 'Instagram', 'x': 'X', 'amazon': 'Amazon'}
 CHINESE = {'v2ex', 'juejin', 'bilibili', 'weibo', 'zhihu'}
-# Not searched on their own, whatever keys lie around. HEYOA's gateway covers KEYED with the owner's ScrapeCreators key (--keys), and not the others.
+# Searched only with a key of the owner's, through HEYOA. The service that covers each, where there is one.
 NEED_KEY = {'reddit', 'tiktok', 'instagram', 'x', 'amazon'}
-KEYED = ('reddit', 'tiktok', 'instagram')
-GATEWAY = '/ai/keys/use/scrapecreators'
-PLACEHOLDER = 'heyoa-managed'  # what last30days gets for a key
-GATEWAY_AT_ONCE = 6            # HEYOA refuses more
+KEYED = {'reddit': 'scrapecreators', 'tiktok': 'scrapecreators', 'instagram': 'scrapecreators', 'x': 'xai'}
+SERVICES = {'scrapecreators': 'ScrapeCreators', 'xai': 'xAI'}
 KINDS = {'dev': ['hackernews', 'github', 'v2ex', 'juejin'],
          'brief': ['hackernews', 'v2ex', 'juejin', 'bilibili'],
          'product': ['bilibili', 'youtube', 'hackernews', 'reddit', 'weibo', 'zhihu', 'tiktok', 'x', 'amazon'],
@@ -341,83 +340,63 @@ def environment(place):
             'LAST30DAYS_LIBRARY_CONTEXT': 'off', 'FROM_BROWSER': 'off', 'LAST30DAYS_TRUST_PROJECT_CONFIG': '0'}
 
 
-# The owner's own key, which stays at HEYOA
+# The owner's own keys, which stay at HEYOA
 
-class Gateway:
-    """A stand-in for the ScrapeCreators API on this machine, for as long as one run lasts. It passes each request on to HEYOA with
-    the ticket and nothing else, and HEYOA puts the key in. The ticket stays in memory: it is never written, printed or handed on."""
+class Keys:
+    """What HEYOA's launcher left in the environment: per service an address on this machine and a ticket for 15 minutes, never a key.
+    Anything else that lies there under the same names is not used."""
 
-    def __init__(self, access):
+    def __init__(self):
         try:
-            self.target = urlsplit(access.strip())
-            fine = (self.target.scheme in ('http', 'https') and self.target.hostname and '@' not in self.target.netloc and self.target.port != 0
-                    and self.target.path.endswith(GATEWAY) and not self.target.query and re.fullmatch(r'hkt_[\w-]{1,200}', self.target.fragment, re.A))
+            said = json.loads(os.environ.get('HEYOA_SERVICES') or 'null')
         except ValueError:
-            fine = False
-        if not fine:
-            raise Stop('--keys takes the "access" value from heyoa_keys (action=open, service=scrapecreators), unchanged. It never takes an API key. '
-                       'Nothing was saved. If the user sent a key in the chat, tell them to revoke it at the provider.')
-        self.trouble, self.count = {}, 0
+            said = None
+        self.launched = isinstance(said, dict)
+        self.states = {str(name).lower(): state for name, state in said.items()} if self.launched else {}
+        self.given, self.trouble, self.counts = {}, {}, {}
+        for service in SERVICES:
+            address, ticket = (os.environ.get(f'{service.upper()}_{name}', '') for name in ('BASE_URL', 'API_KEY'))
+            if self.states.get(service) == 'ready' and re.fullmatch(r'http://127\.0\.0\.1:\d{1,5}(?:/[\w./-]*)?', address, re.A) and re.fullmatch(r'hkt_[\w-]{1,200}', ticket, re.A):
+                self.given[service] = {f'{service.upper()}_BASE_URL': address, f'{service.upper()}_API_KEY': ticket}
+        self.sources = [source for source, service in KEYED.items() if service in self.given]
 
-    def ask(self, path):
-        """(status, retry-after, body) from HEYOA."""
-        link = (http.client.HTTPSConnection if self.target.scheme == 'https' else http.client.HTTPConnection)(self.target.hostname, self.target.port, timeout=60)
+    def environment(self, source):
+        """Only for the source that needs it: last30days would find other uses for a key."""
+        # Not first the public pages of Reddit, which refuse servers, and no other way to X.
+        way = {'LAST30DAYS_X_BACKEND': 'xai'} if source == 'x' else {'LAST30DAYS_REDDIT_BACKEND': 'scrapecreators'}
+        return {**self.given[KEYED[source]], **way}
+
+    def without(self, source):
+        """The result of a source that is not searched."""
+        state = self.states.get(KEYED.get(source), 'missing') if self.launched else 'missing'
+        known = {'expired': 'key-auth', 'daily_limit': 'key-daily', 'not_for_this_assistant': 'key-not_found', 'unavailable': 'error', 'stopped_by_heyoa': 'error', 'ready': 'error'}
+        return {'state': known.get(state, 'needs-key'), 'detail': 'can be added' if self.launched and source in KEYED and state not in known else '', 'items': []}
+
+    def look(self):
+        """Asks the launcher how it went. `trouble`: why a source got nothing, when it is about the key and not about the topic."""
+        address = os.environ.get('HEYOA_STATUS_URL', '')
+        if not self.given or not re.fullmatch(r'http://127\.0\.0\.1:\d{1,5}/status', address, re.A):
+            return
+        ticket = next(iter(self.given.items()))[1]
+        request = urllib.request.Request(address, headers={'x-api-key': next(value for name, value in ticket.items() if name.endswith('_API_KEY'))})
         try:
-            link.request('GET', self.target.path + path, headers={'x-heyoa-ticket': self.target.fragment, 'accept': 'application/json'})
-            answer = link.getresponse()
-            return answer.status, answer.getheader('retry-after'), answer.read()
-        except (OSError, http.client.HTTPException):
-            return 502, None, b'{"error":"HEYOA did not answer","code":"unavailable"}'
-        finally:
-            link.close()
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as answer:
+                told = json.load(answer)['services']
+            for service in self.given:
+                its = told.get(service) or {}
+                self.counts[service] = int(its.get('requests') or 0)
+                for problem in its.get('problems') or []:
+                    if problem.get('code') in KEY_TROUBLE:
+                        path = str(problem.get('path'))  # Instagram is also looked up through /v1/google/search
+                        source = 'x' if service == 'xai' else next((s for s in KEYED if f'/{s}/' in path), 'instagram')
+                        self.trouble.setdefault(source, problem['code'])
+        except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+            pass
 
-    def note(self, path, status, body):
-        """Remembers why a source got nothing, when it is about the key and not about the topic."""
-        code = error = ''
-        if status >= 400:
-            with contextlib.suppress(ValueError, AttributeError):
-                answer = json.loads(body)
-                code, error = str(answer.get('code') or ''), str(answer.get('error') or '')
-        self.count += not code  # with one, HEYOA itself refused
-        why = code if code in ('ticket', 'auth', 'not_found') else 'daily' if code == 'limit' and error.startswith('Today') else 'credits' if status == 402 else ''
-        source = next((s for s in KEYED if f'/{s}/' in path), 'instagram')  # it is also looked up through /v1/google/search
-        if why:
-            self.trouble.setdefault(source, why)
-
-    def __enter__(self):
-        gateway, turn = self, threading.BoundedSemaphore(GATEWAY_AT_ONCE)
-
-        class Forward(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                with turn:
-                    status, wait, body = gateway.ask(self.path)
-                    gateway.note(self.path.partition('?')[0], status, body)
-                self.send_response(status)
-                self.send_header('content-type', 'application/json')
-                self.send_header('content-length', str(len(body)))
-                if wait:
-                    self.send_header('retry-after', wait)
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *_):
-                pass
-
-        class Server(http.server.ThreadingHTTPServer):
-            daemon_threads = True
-
-            def handle_error(self, *_):  # last30days stopped waiting
-                pass
-
-        self.server = Server(('127.0.0.1', 0), Forward)
-        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True).start()
-        self.environment = {'SCRAPECREATORS_BASE_URL': f'http://127.0.0.1:{self.server.server_port}', 'SCRAPECREATORS_API_KEY': PLACEHOLDER,
-                            'LAST30DAYS_REDDIT_BACKEND': 'scrapecreators'}  # not first the public pages, which refuse servers
-        return self
-
-    def __exit__(self, *_):
-        self.server.shutdown()
-        self.server.server_close()
+    def stopped(self, source):
+        """The next request to this service would only be refused again."""
+        self.look()
+        return next((why for other, why in self.trouble.items() if KEYED[other] == KEYED[source]), None)
 
 
 # Research
@@ -500,10 +479,14 @@ def together(parts, trouble):
 def run(place, args):
     if not 1 <= args.days <= 30:
         raise Stop('--days is between 1 and 30.')
-    keys = Gateway(args.keys) if args.keys is not None else None
+    keys = Keys()
+    if args.keys is not None:  # From an older copy of the guide. What was typed is neither used nor repeated.
+        say('NOTE: --keys is no longer used and was ignored. Reddit, TikTok, Instagram and X are searched when this is started with HEYOA\'s launcher: '
+            'see step 0 in skills/last30days-heyoa/SKILL.md. Keys never go into a command or the chat.')
+    most = LAUNCHED_LIMIT if keys.launched else RUN_LIMIT
     install(place)
     folder = engine(place)
-    sources = [s.strip().lower() for s in args.sources.split(',') if s.strip()] if args.sources else [*KINDS[args.kind], *(KEYED if keys else ())]
+    sources = [s.strip().lower() for s in args.sources.split(',') if s.strip()] if args.sources else [*KINDS[args.kind], *keys.sources]
     unknown = [s for s in sources if s not in NAMES]
     if unknown:
         raise Stop(f'Unknown source: {", ".join(unknown)}. Known: {", ".join(NAMES)}.')
@@ -511,37 +494,40 @@ def run(place, args):
     start = end - datetime.timedelta(days=args.days)
     results, ask = {}, []
     for source in dict.fromkeys(sources):
-        if source in NEED_KEY and not (keys and source in KEYED):
-            results[source] = {'state': 'needs-key', 'detail': '', 'items': []}
+        if source in NEED_KEY and source not in keys.sources:
+            results[source] = keys.without(source)
         elif source == 'youtube' and not (place.bin / 'yt-dlp').is_file():
             results[source] = {'state': 'error', 'detail': 'yt-dlp could not be installed', 'items': []}
         else:
             ask.append(source)
     began = time.monotonic()
-    say(f'Asking {len(ask)} sources, at most {RUN_LIMIT} s ...')
+    say(f'Asking {len(ask)} sources, at most {most} s ...')
 
     def one(task):
         source, phrase = task
-        left = RUN_LIMIT - (time.monotonic() - began)
+        left = most - (time.monotonic() - began)
         if left < 5:
             return {'state': 'timeout', 'detail': 'no time left', 'items': []}
         if phrase:
-            if keys.trouble:  # it would only be refused again
-                return {'state': 'key-' + next(iter(keys.trouble.values())), 'detail': '', 'items': []}
-            return ask_source(place, folder, source, [phrase], phrase, args.days, min(KEYED_LIMIT, left), True, keys.environment)
+            if why := keys.stopped(source):
+                return {'state': 'key-' + why, 'detail': '', 'items': []}
+            return ask_source(place, folder, source, [phrase], phrase, args.days, min(KEYED_LIMIT, left), True, keys.environment(source))
         queries = (args.zh if source in CHINESE else args.en) or [args.topic]
         return ask_source(place, folder, source, queries[:3], args.topic, args.days, min(SOURCE_LIMIT, left),
                           args.kind not in ('dev', 'topic'))
 
     # For these sources last30days searches the topic and nothing else, so each phrase is a topic of its own. They are the slowest and go first.
     tasks = [(source, phrase) for phrase in (args.en or [args.topic])[:3] for source in ask if source in KEYED]
+    tasks.sort(key=lambda task: task[0] != 'x')  # a model that searches: a minute or more of waiting, which must not keep the others waiting
+    slots = AT_ONCE + sum(source == 'x' for source, _ in tasks)
     tasks += [(source, '') for source in ask if source not in KEYED]
-    with keys or contextlib.nullcontext(), concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
+    with concurrent.futures.ThreadPoolExecutor(slots) as pool:
         parts = {}
         for (source, _), result in zip(tasks, pool.map(one, tasks)):
             parts.setdefault(source, []).append(result)
+    keys.look()
     for source, found in parts.items():
-        results[source] = together(found, keys.trouble.get(source) if source in KEYED else None)
+        results[source] = together(found, keys.trouble.get(source))
     sent = set(load(series_file(place, args.topic), [])) if args.kind == 'brief' else set()
     for result in results.values():
         fresh, seen = [], set()
@@ -562,10 +548,10 @@ def run(place, args):
     for old in sorted(place.runs.iterdir())[:-20]:
         shutil.rmtree(old, ignore_errors=True)
     show(place, record, folder.name)
-    if keys:
-        say(f'Requests sent with the owner\'s ScrapeCreators key: {keys.count}.')
-        for why in dict.fromkeys(keys.trouble.values()):
-            say('KEY: ' + KEY_TROUBLE[why][0])
+    for service in keys.given:
+        say(f'Requests sent with the owner\'s {SERVICES[service]} key: {keys.counts.get(service, 0)}.')
+    for service, why in dict.fromkeys((KEYED[source], why) for source, why in keys.trouble.items()):
+        say('KEY: ' + KEY_TROUBLE[why][0].format(SERVICES[service]))
 
 
 def show(place, record, name):
@@ -654,7 +640,10 @@ def outcome(source, result, lang):
     items = len(result['items'])
     dropped = result.get('left_out', 0)
     if state == 'needs-key':
-        if source not in KEYED:
+        if source == 'x' and detail:
+            return (('需 Key', '未搜索。可在工作台添加自己的 xAI Key，不要发到对话里') if zh else
+                    ('Needs a key', 'Not searched. You can add your own xAI key in the Workbench, never in the chat'))
+        if source == 'x' or source not in KEYED:
             return ('需 Key', '未搜索，HEYOA 还不支持这个平台') if zh else ('Needs a key', 'Not searched. HEYOA does not support this site yet')
         return (('需 Key', '未搜索。可在工作台添加自己的 ScrapeCreators Key，不要发到对话里') if zh else
                 ('Needs a key', 'Not searched. You can add your own ScrapeCreators key in the Workbench, never in the chat'))
@@ -673,7 +662,7 @@ def outcome(source, result, lang):
     join = lambda why: f'{why}，{quiet}' if zh else f'{why}. {quiet}'
     if state.startswith('key-'):
         status, why = KEY_TROUBLE[state[4:]][1 if zh else 2]
-        return (status, join(why))
+        return (status, join(why.format(SERVICES[KEYED[source]])))
     if state == 'timeout':
         return ('超时' if zh else 'Timed out', join('没有及时返回' if zh else 'No answer in time'))
     if state == 'rate-limited' or re.search(r'\b429\b', detail):
@@ -685,17 +674,17 @@ def outcome(source, result, lang):
 
 # What the assistant should do, and what the table says: (status, note) in Chinese and in English.
 KEY_TROUBLE = {
-    'ticket': ('The ticket is no longer valid: it lasts 15 minutes. Call heyoa_keys (action=open, service=scrapecreators) once more and repeat the same run with the new access. Do this once.',
+    'ticket': ('The ticket is no longer valid: it lasts 15 minutes. Run the same command again once.',
                ('未能访问', '临时访问已过期'), ('Not reachable', 'The temporary access ran out')),
-    'auth': ('ScrapeCreators no longer accepts this key. Do not retry. Tell the user to replace it in the HEYOA Workbench: Settings, Connected accounts, Data service keys. Never take it in the chat.',
-             ('Key 已失效', 'ScrapeCreators 不再接受这个 Key，请在工作台的“设置 → 连接的账号 → 数据服务 Key”里更换'),
-             ('Key refused', 'ScrapeCreators no longer accepts this key. Replace it in the Workbench under Settings, Connected accounts, Data service keys')),
-    'not_found': ('There is no key for this assistant any more. Look with heyoa_keys (action=list), or go on without these sources.',
-                  ('需 Key', '没有可供这个助手使用的 Key'), ('Needs a key', 'There is no key this assistant may use')),
-    'daily': ("Today's limit of requests through HEYOA is used up. Do not retry today.",
-              ('次数用完', '今天通过 HEYOA 查询的次数已用完'), ('Daily limit', "Today's requests through HEYOA are used up")),
-    'credits': ("The user's ScrapeCreators credits are used up. Do not retry. They can add credits at ScrapeCreators.",
-                ('额度用完', 'ScrapeCreators 账户的额度已用完'), ('No credits left', 'The credits of the ScrapeCreators account are used up')),
+    'auth': ('{} no longer accepts this key. Do not retry. Tell the user to replace it in the HEYOA Workbench: Settings, Connected accounts. Never take it in the chat.',
+             ('Key 已失效', '{} 不再接受这个 Key，请在工作台的“设置 → 连接的账号”里更换'),
+             ('Key refused', '{} no longer accepts this key. Replace it in the Workbench under Settings, Connected accounts')),
+    'not_found': ('There is no {} key for this assistant any more. Look with heyoa_keys (action=list), or go on without these sources.',
+                  ('需 Key', '没有可供这个助手使用的 {} Key'), ('Needs a key', 'There is no {} key this assistant may use')),
+    'daily': ("Today's limit of requests to {} through HEYOA is used up. Do not retry today.",
+              ('次数用完', '今天通过 HEYOA 查询 {} 的次数已用完'), ('Daily limit', "Today's requests to {} through HEYOA are used up")),
+    'credits': ("The user's {0} credits are used up. Do not retry. They can add credits at {0}.",
+                ('额度用完', '{} 账户的额度已用完'), ('No credits left', 'The credits of the {} account are used up')),
 }
 START, END = '<!-- l30 sources -->', '<!-- /l30 sources -->'
 
@@ -780,7 +769,7 @@ def main(argv=None):
     p.add_argument('--days', type=int, default=30)
     p.add_argument('--sources')
     p.add_argument('--lang', choices=('zh', 'en'), default='en')
-    p.add_argument('--keys', metavar='ACCESS', help='the "access" value from heyoa_keys (action=open), unchanged. Never an API key')
+    p.add_argument('--keys', nargs='?', const='', help=argparse.SUPPRESS)  # older copies of the guide still give it
     for name in ('add', 'finish'):
         p = commands.add_parser(name)
         p.add_argument('--run')

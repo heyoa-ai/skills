@@ -17,8 +17,10 @@ if act.get('hang'):
     time.sleep(60)
 if act.get('ask'):  # as last30days does, with the address and the key it was given
     import urllib.request
+    base, headers, body = ((os.environ['XAI_BASE_URL'], {'Authorization': 'Bearer ' + os.environ['XAI_API_KEY']}, b'{}') if source == 'x' else
+                           (os.environ['SCRAPECREATORS_BASE_URL'], {'x-api-key': os.environ['SCRAPECREATORS_API_KEY']}, None))
     try:
-        urllib.request.urlopen(urllib.request.Request(os.environ['SCRAPECREATORS_BASE_URL'] + act['ask'], headers={'x-api-key': os.environ['SCRAPECREATORS_API_KEY']}), timeout=20).read()
+        urllib.request.urlopen(urllib.request.Request(base + act['ask'], body, headers), timeout=20).read()
     except OSError:
         pass
 if act.get('crash'):

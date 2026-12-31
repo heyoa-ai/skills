@@ -28,7 +28,7 @@ Use it exactly like this, with a time limit of 180 seconds.
 
 - `--zh` and `--en` are search phrases of 1 to 3 words, the way people write them in a title. Up to three of each. Give both languages: Chinese sites get `--zh`, the others `--en`. For rivals use one phrase per product name.
 - `--lang` is the language of the source table: `zh` for Chinese, otherwise `en`. Write the report in the user's language, and translate the table only if it is neither.
-- Reddit, TikTok and Instagram need the user's own key and `--keys`: do step 0 below first. Everything else works without.
+- Reddit, TikTok, Instagram and X need the user's own key and another way to start: do step 0 below first. Everything else works without.
 
 Then follow the lines after `NEXT`. They name the exact commands. If a line starts with `STOP`, do what it says. Never go around it.
 
@@ -45,23 +45,28 @@ Then follow the lines after `NEXT`. They name the exact commands. If a line star
 
 Make one issue and show it. Set up the schedule only after the user agrees to it. The task then says: follow `skills/last30days-heyoa/SKILL.md` in the assistant's own directory with the same topic, phrases and `--kind brief`, and end with `finish draft.md --sent`, so that the next issue brings no link twice. If there is nothing new, send one line that says so.
 
-## Reddit, TikTok and Instagram: step 0, only when they matter
+## Reddit, TikTok, Instagram and X: step 0, only when they matter
 
-What buyers say (`product`), a look at a product category (`market`), or a user who names one of these sites. Skip this for `dev`, for `brief`, and when the user wants free sources only. They are searched through ScrapeCreators, with a key the user pays for. The key stays encrypted at HEYOA: neither you nor `l30.py` ever sees it.
+What buyers say (`product`), a look at a product category (`market`), or a user who names one of these sites. Skip this for `dev`, for `brief`, and when the user wants free sources only: it spends the user's credits.
 
-1. `heyoa_keys` (action=list). Look at `scrapecreators`.
-2. `missing` or `expired`: `heyoa_keys` (action=request, service=scrapecreators). HEYOA opens a safe dialog in the Workbench where the user types the key. Follow the `next` it returns. If it says to end your turn, do so.
-3. `ready`: `heyoa_keys` (action=open, service=scrapecreators), right before the run. Hand its `access` to the run, unchanged and in single quotes:
+Reddit, TikTok and Instagram are searched through ScrapeCreators, X through xAI, each with a key the user pays for. The keys stay encrypted at HEYOA: neither you nor `l30.py` ever sees them.
+
+1. `heyoa_keys` (action=list). Look at `scrapecreators`, and at `xai` when X matters.
+2. `missing` or `expired`: `heyoa_keys` (action=request, service=scrapecreators), or service=xai. HEYOA opens a safe dialog in the Workbench where the user types the key. Follow the `next` it returns. If it says to end your turn, do so.
+3. Put HEYOA's launcher in front of the same `run`, with the same time limit of 180 seconds:
 
 ```bash
-/usr/local/bin/python3 <this folder>/l30.py run "robot vacuums" --kind product --lang en --en "Roborock vacuum" --en "Ecovacs vacuum" --keys '<access>'
+python3 -B /opt/heyoa-runtime-control/channel-control/heyoa_launch.py --optional scrapecreators --optional xai --timeout 170 -- /usr/local/bin/python3 <this folder>/l30.py run "robot vacuums" --kind product --lang en --en "Roborock vacuum" --en "Ecovacs vacuum"
 ```
 
-- `access` is a ticket for 15 minutes. Do not repeat it to the user, and do not put it in a file, a memory, a scheduled task or another program. Open a new one for each run.
-- Each run spends the user's ScrapeCreators credits, more with each `--en` phrase, and HEYOA passes on 300 requests a day. One run is enough. Do not repeat it for a better result.
-- `declined`, `not_for_this_assistant`, no answer, or no `heyoa_keys` tool here (as in Telegram): run without `--keys` and say once which sources are missing.
-- A line that starts with `KEY:` after the run says what is wrong. Ticket no longer valid: open a new one and repeat the run once. Key refused: the user replaces it in the Workbench under Settings, Connected accounts, Data service keys, or in the dialog of action=request.
-- X and Amazon are not covered. They stay marked as not searched.
+- Only `run` needs the launcher. `add` and `finish` do not.
+- For a site the user named, add `--sources`, for example `--sources reddit,x`. If they want only one of the two services, leave the other `--optional` out.
+- What is not connected is left out, and the table says so. One key is enough to start: do not ask for the second unless the user wants its sites.
+- Each run spends the user's credits, more with each `--en` phrase, and HEYOA limits the requests of a day. One run is enough. Do not repeat it for a better result.
+- `declined`, `not_for_this_assistant` or no answer: go on without that service and say once which sources are missing.
+- If the launcher file is not there (an older container) or there is no `heyoa_keys` tool: start `run` without the launcher, as in step 1, and say once that Reddit, TikTok, Instagram and X were not searched.
+- A line that starts with `KEY:` says what is wrong. Ticket no longer valid: run the same command again once. Key refused: the user replaces it in the Workbench under Settings, Connected accounts, or in the dialog of action=request.
+- Amazon is not covered. It stays marked as not searched.
 
 ## API keys never go through the chat
 
