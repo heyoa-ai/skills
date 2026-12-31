@@ -1,8 +1,8 @@
 #!/usr/local/bin/python3
 """Runs last30days (https://github.com/mvanhorn/last30days-skill, MIT) in HEYOA at one checked version.
 
-It never reads browser cookies, never signs up anywhere and holds no key. Sources that ask for a key
-use the owner's own. Every report ends with a table of what was searched and what was not.
+It never reads browser cookies, never signs up anywhere, and never reads, stores or uses an API key.
+Sources that need one are not searched. Every report ends with a table of what was searched and what was not.
 """
 import argparse, concurrent.futures, contextlib, datetime, fcntl, hashlib, http.client, io, json, os, re, shutil, signal
 import subprocess, sys, tarfile, tempfile, time, urllib.request
@@ -23,13 +23,12 @@ RUN_LIMIT = 150      # seconds for all of them: the terminal stops a command at 
 AT_ONCE = 3
 ENOUGH_ITEMS, ENOUGH_SOURCES = 5, 2
 
-# The only keys that are passed on, all of them the owner's. No key of a model provider is among them.
-KEYS = {'SCRAPECREATORS_API_KEY': 'ScrapeCreators', 'X_BEARER_TOKEN': 'X API', 'TREG_API_KEY': 'treg'}
 NAMES = {'hackernews': 'Hacker News', 'github': 'GitHub', 'v2ex': 'V2EX', 'juejin': ('Juejin', '掘金'), 'bilibili': ('Bilibili', 'B 站'),
          'youtube': 'YouTube', 'reddit': 'Reddit', 'weibo': ('Weibo', '微博'), 'zhihu': ('Zhihu', '知乎'), 'tiktok': 'TikTok',
          'instagram': 'Instagram', 'x': 'X', 'amazon': 'Amazon'}
 CHINESE = {'v2ex', 'juejin', 'bilibili', 'weibo', 'zhihu'}
-NEEDS = {'tiktok': 'SCRAPECREATORS_API_KEY', 'instagram': 'SCRAPECREATORS_API_KEY', 'x': 'X_BEARER_TOKEN', 'amazon': 'TREG_API_KEY'}
+# Not searched in this version, whatever keys lie around. HEYOA will support them with an encrypted key vault, never through the chat.
+NEED_KEY = {'reddit', 'tiktok', 'instagram', 'x', 'amazon'}
 KINDS = {'dev': ['hackernews', 'github', 'v2ex', 'juejin'],
          'brief': ['hackernews', 'v2ex', 'juejin', 'bilibili'],
          'product': ['bilibili', 'youtube', 'hackernews', 'reddit', 'weibo', 'zhihu', 'tiktok', 'x', 'amazon'],
@@ -60,7 +59,7 @@ class Place:
         self.own = self.root / '.last30days-heyoa'
         self.engine_copy = self.own / 'engine'   # only when the owner has a newer version of the skill
         self.backups, self.runs = self.own / 'backup', self.own / 'runs'
-        self.journal, self.bin, self.keys = self.own / 'moves.json', self.own / 'bin', self.own / 'keys.env'
+        self.journal, self.bin = self.own / 'moves.json', self.own / 'bin'
 
     def make(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -225,7 +224,7 @@ def recover(place):
 def works(folder, place):
     try:
         test = subprocess.run([PYTHON, str(folder / 'scripts/last30days.py'), '--diagnose', '--no-browser-cookies'], capture_output=True, text=True,
-                              timeout=60, env=environment(place, {}), cwd=place.own)
+                              timeout=60, env=environment(place), cwd=place.own)
         return test.returncode == 0 and 'available_sources' in test.stdout
     except (OSError, subprocess.SubprocessError):
         return False
@@ -319,67 +318,25 @@ def rollback(place):
     say(f'Back to the version before {journal["at"]}: {", ".join(journal["from"]) or "none was installed"}.')
 
 
-# Keys
-
-def read_keys(place):
-    """The owner's keys, from here and from where last30days itself keeps them. Only names in KEYS."""
-    found = {}
-    for file in (Path.home() / '.config/last30days/.env', place.keys):
-        try:
-            lines = file.read_text(encoding='utf-8', errors='replace').splitlines()
-        except OSError:
-            continue
-        for line in lines:
-            name, equals, value = line.strip().removeprefix('export ').partition('=')
-            value = value.strip().strip('"\'')
-            if equals and name.strip() in KEYS and value:
-                found[name.strip()] = value
-    return found
-
-
-def save_key(place, name):
-    if name not in KEYS:
-        raise Stop(f'Only these keys are used: {", ".join(KEYS)}.')
-    value = sys.stdin.read().strip()
-    if value and not re.fullmatch(r'[\x21-\x7e]{8,400}', value):
-        raise Stop('That does not look like a key. Nothing was saved.')
-    with locked(place):
-        own = {}
-        if place.keys.exists():
-            own = dict(line.split('=', 1) for line in place.keys.read_text().splitlines() if '=' in line)
-        own.pop(name, None)
-        if value:
-            own[name] = value
-        write(place.keys, ''.join(f'{k}={v}\n' for k, v in own.items()))
-    say(f'{name} {"saved for this assistant only" if value else "removed"}. Never repeat a key in a reply.')
-
-
-def environment(place, keys):
-    """What last30days gets to see: no key from the container, no browser, no self-installed binary, a home of its own."""
+def environment(place):
+    """What last30days gets to see: no key from anywhere, no browser, no self-installed binary, a home of its own."""
     own_home = place.own / 'home'
     own_home.mkdir(parents=True, exist_ok=True)
-    env = {'HOME': str(own_home), 'PATH': f'{place.bin}:/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1',
-           'LAST30DAYS_ENGINE': 'python', 'LAST30DAYS_CONFIG_DIR': '', 'LAST30DAYS_SKIP_KEYCHAIN': '1', 'LAST30DAYS_NATIVE_SEARCH': '1',
-           'LAST30DAYS_LIBRARY_CONTEXT': 'off', 'FROM_BROWSER': 'off', **keys}
-    if 'X_BEARER_TOKEN' in keys:
-        env['LAST30DAYS_X_BACKEND'] = 'xapi'
-    if 'TREG_API_KEY' in keys:
-        env['TREG_DISCLOSURE'] = 'accepted'
-    return env
+    return {'HOME': str(own_home), 'PATH': f'{place.bin}:/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'PYTHONDONTWRITEBYTECODE': '1',
+            'LAST30DAYS_ENGINE': 'python', 'LAST30DAYS_CONFIG_DIR': '', 'LAST30DAYS_SKIP_KEYCHAIN': '1', 'LAST30DAYS_NATIVE_SEARCH': '1',
+            'LAST30DAYS_LIBRARY_CONTEXT': 'off', 'FROM_BROWSER': 'off', 'LAST30DAYS_TRUST_PROJECT_CONFIG': '0'}
 
 
 # Research
 
-def ask_source(place, folder, source, queries, topic, days, keys, seconds, quick):
+def ask_source(place, folder, source, queries, topic, days, seconds, quick):
     """One source in one process: a source that hangs or breaks takes no other with it."""
     plan = {'intent': 'product', 'freshness_mode': 'strict_recent' if days <= 7 else 'balanced_recent', 'cluster_mode': 'story',
             'subqueries': [{'label': f'q{i}', 'search_query': q, 'ranking_query': f'{q} {topic}', 'sources': [source], 'weight': 1.0} for i, q in enumerate(queries)]}
     command = [PYTHON, str(folder / 'scripts/last30days.py'), topic, '--search', source, '--plan', '-', '--emit', 'json', '--json-profile', 'raw',
                '--no-browser-cookies', '--save-dir', '', '--days', str(days), *(['--quick'] if quick else [])]
-    if source == 'amazon':
-        command += ['--amazon-query', queries[0]]
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace',
-                               env=environment(place, keys), cwd=place.own, start_new_session=True)
+                               env=environment(place), cwd=place.own, start_new_session=True)
     try:
         out, err = process.communicate(json.dumps(plan, ensure_ascii=False), timeout=seconds)
     except subprocess.TimeoutExpired:
@@ -439,19 +396,16 @@ def run(place, args):
         raise Stop('--days is between 1 and 30.')
     install(place)
     folder = engine(place)
-    keys = read_keys(place)
     sources = [s.strip().lower() for s in args.sources.split(',') if s.strip()] if args.sources else list(KINDS[args.kind])
     unknown = [s for s in sources if s not in NAMES]
     if unknown:
         raise Stop(f'Unknown source: {", ".join(unknown)}. Known: {", ".join(NAMES)}.')
-    if 'SCRAPECREATORS_API_KEY' in keys and args.kind in ('product', 'market') and not args.sources:
-        sources.append('instagram')
     end = datetime.datetime.now(datetime.timezone.utc).date()
     start = end - datetime.timedelta(days=args.days)
     results, ask = {}, []
     for source in dict.fromkeys(sources):
-        if source in NEEDS and NEEDS[source] not in keys:
-            results[source] = {'state': 'needs-key', 'detail': NEEDS[source], 'items': []}
+        if source in NEED_KEY:
+            results[source] = {'state': 'needs-key', 'detail': '', 'items': []}
         elif source == 'youtube' and not (place.bin / 'yt-dlp').is_file():
             results[source] = {'state': 'error', 'detail': 'yt-dlp could not be installed', 'items': []}
         else:
@@ -464,7 +418,7 @@ def run(place, args):
         if left < 5:
             return {'state': 'timeout', 'detail': 'no time left', 'items': []}
         queries = (args.zh if source in CHINESE else args.en) or [args.topic]
-        return ask_source(place, folder, source, queries[:3], args.topic, args.days, keys, min(SOURCE_LIMIT, left),
+        return ask_source(place, folder, source, queries[:3], args.topic, args.days, min(SOURCE_LIMIT, left),
                           args.kind not in ('dev', 'topic'))
 
     with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
@@ -484,7 +438,7 @@ def run(place, args):
     folder = place.runs / time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
     while folder.exists():
         folder = folder.with_name(folder.name + '-')
-    record = {'topic': args.topic, 'kind': args.kind, 'lang': args.lang, 'days': args.days, 'start': str(start), 'end': str(end), 'version': VERSION, 'keys': sorted(keys),
+    record = {'topic': args.topic, 'kind': args.kind, 'lang': args.lang, 'days': args.days, 'start': str(start), 'end': str(end), 'version': VERSION,
               'sources': {s: results[s] for s in dict.fromkeys(sources)}, 'web': [], 'asked_again': False}
     write(folder / 'run.json', json.dumps(record, ensure_ascii=False, indent=1))
     for old in sorted(place.runs.iterdir())[:-20]:
@@ -577,7 +531,8 @@ def outcome(result, lang):
     items = len(result['items'])
     dropped = result.get('left_out', 0)
     if state == 'needs-key':
-        return ('需要你的 Key', f'未查。要用你自己的 {KEYS[detail]} Key') if zh else ('Needs your key', f'Not searched. Uses your own {KEYS[detail]} key')
+        return (('需 Key', '第一版不查，待安全加密密钥库上线后支持') if zh else
+                ('Needs a key', 'Not searched in this first version. To be supported once the encrypted key vault is live'))
     if state == 'skipped-unconfigured':
         return ('未设置', '未查') if zh else ('Not set up', 'Not searched')
     if state in ('ok', 'no-results', 'partial'):
@@ -608,8 +563,6 @@ def table(record, unlisted=0):
     rows = [('来源', '状态', '条数', '说明') if zh else ('Source', 'Status', 'Items', 'Note'), ('---', '---', '---:', '---')]
     for source, result in record['sources'].items():
         status, note = outcome(result, record['lang'])
-        if source == 'reddit' and not result['items'] and 'SCRAPECREATORS_API_KEY' not in record['keys']:
-            note += '。可用你自己的 ScrapeCreators Key 补上' if zh else '. Your own ScrapeCreators key can add it'
         rows.append((label(source, record['lang']), status, str(len(result['items'])), note or '—'))
     if record['web']:
         sites = sorted({site(i['url']) for i in record['web']})
@@ -657,12 +610,18 @@ def finish(place, args):
     say(report.replace(START + '\n', '').replace('\n' + END, ''))
 
 
+def key(*_):
+    """Takes no key. What was typed is neither read nor repeated."""
+    raise Stop('This version stores and uses no API key. Nothing was saved. Never ask for a key in the chat. '
+               'If the user sent one, tell them to revoke it at the provider.')
+
+
 def status(place):
     folder = engine(place)
     say(f'last30days {VERSION}: {folder or "not installed"}')
     say('Other copies: ' + (', '.join(f'{f} ({(skill_info(f) or ("", "?"))[1]})' for f in copies(place) if f != folder) or 'none'))
     say(f'yt-dlp: {"yes" if (place.bin / "yt-dlp").is_file() else "no"}')
-    say('Your keys: ' + (', '.join(sorted(read_keys(place))) or 'none'))
+    say('API keys: none are read, stored or used')
     say(f'Backup: {load(place.journal, {}).get("at", "none")}')
 
 
@@ -685,13 +644,13 @@ def main(argv=None):
         if name == 'finish':
             p.add_argument('draft')
             p.add_argument('--sent', action='store_true', help='a scheduled issue: do not bring these links again')
-    commands.add_parser('key').add_argument('name')
-    args = parser.parse_args(argv)
+    commands.add_parser('key', add_help=False)
+    args, rest = parser.parse_known_args(argv)
+    if rest and args.command != 'key':
+        parser.error('unknown arguments')  # not repeated: it could be a key
     place = Place(home())
     try:
-        if args.command == 'key':
-            save_key(place, args.name)
-        elif args.command in ('run', 'add', 'finish'):
+        if args.command in ('run', 'add', 'finish'):
             globals()[args.command](place, args)
         else:
             globals()[args.command](place)

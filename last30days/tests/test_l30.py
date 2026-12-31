@@ -199,14 +199,14 @@ class Install(Case):
 
 class Research(Case):
     def test_each_kind_of_trouble_has_its_own_words(self):
-        self.fake(hackernews={'items': [post(1)]}, reddit={'state': 'unreachable', 'detail': 'search blocked; HTTP 403'}, v2ex={'state': 'rate-limited', 'detail': 'HTTP 429'},
-                  juejin={'hang': True}, github={'crash': True}, weibo={'state': 'schema-drift', 'detail': 'Invalid JSON'}, zhihu={'off': True}, bilibili={'state': 'error', 'detail': 'HTTP 412'})
+        self.fake(hackernews={'items': [post(1)]}, v2ex={'state': 'rate-limited', 'detail': 'HTTP 429'},
+                  juejin={'hang': True}, github={'crash': True}, weibo={'state': 'unreachable', 'detail': 'search blocked; HTTP 403'}, zhihu={'off': True}, bilibili={'state': 'error', 'detail': 'HTTP 412'})
         with mock.patch.object(l30, 'SOURCE_LIMIT', 2):
             code, out = self.call('run', '话题', '--lang', 'zh', '--sources', 'hackernews,reddit,v2ex,juejin,github,weibo,zhihu,bilibili,youtube,tiktok,x,amazon')
         self.assertEqual(code, 0, out)
-        for row in ('| Hacker News | 已查 | 1 | — |', '| Reddit | 未能访问 | 0 | 平台拒绝了访问，不代表没有讨论。可用你自己的 ScrapeCreators Key 补上 |', '| V2EX | 被限流 | 0 | 平台限制了访问次数 (429)，不代表没有讨论 |', '| 掘金 | 超时 | 0 |',
-                    '| GitHub | 未能访问 | 0 | 这次没有取到内容，不代表没有讨论 |', '| 微博 | 未能访问 | 0 |', '| 知乎 | 未设置 | 0 |', '| B 站 | 未能访问 | 0 | 平台拒绝了访问',
-                    '| YouTube | 已查 | 0 | 没有找到相关内容 |', '| TikTok | 需要你的 Key | 0 | 未查。要用你自己的 ScrapeCreators Key |', '| X | 需要你的 Key |', '| Amazon | 需要你的 Key |'):
+        for row in ('| Hacker News | 已查 | 1 | — |', '| Reddit | 需 Key | 0 | 第一版不查，待安全加密密钥库上线后支持 |', '| V2EX | 被限流 | 0 | 平台限制了访问次数 (429)，不代表没有讨论 |', '| 掘金 | 超时 | 0 |',
+                    '| GitHub | 未能访问 | 0 | 这次没有取到内容，不代表没有讨论 |', '| 微博 | 未能访问 | 0 | 平台拒绝了访问，不代表没有讨论 |', '| 知乎 | 未设置 | 0 |', '| B 站 | 未能访问 | 0 | 平台拒绝了访问',
+                    '| YouTube | 已查 | 0 | 没有找到相关内容 |', '| TikTok | 需 Key | 0 | 第一版不查，待安全加密密钥库上线后支持 |', '| X | 需 Key |', '| Amazon | 需 Key |'):
             self.assertIn(row, out)
 
     def test_the_whole_run_has_a_limit(self):
@@ -265,25 +265,42 @@ class Keys(Case):
     def seen(self):
         return [json.loads(p.read_text()) for p in self.place.own.glob('env-*.json')]
 
-    def test_nothing_of_the_container_is_passed_on(self):
-        (self.user / '.config/last30days').mkdir(parents=True)
-        (self.user / '.config/last30days/.env').write_text('OPENAI_API_KEY=users-model-key\nFROM_BROWSER=chrome\nAUTH_TOKEN=cookie\nX_BEARER_TOKEN="users-x-key-123"\n')
-        self.call('run', 'x', '--sources', 'x,tiktok,hackernews')
+    def test_no_key_is_used_wherever_it_lies(self):
+        """Container, last30days' own file, our earlier file, a project file: nothing reaches last30days, and nothing is changed."""
+        planted = {self.user / '.config/last30days/.env': 'SCRAPECREATORS_API_KEY=planted-1\nX_BEARER_TOKEN="planted-2"\nFROM_BROWSER=chrome\n',
+                   self.place.own / 'keys.env': 'SCRAPECREATORS_API_KEY=planted-3\nTREG_API_KEY=planted-4\n',
+                   self.root / '.claude/last30days.env': 'SCRAPECREATORS_API_KEY=planted-5\n'}
+        for file, text in planted.items():
+            file.parent.mkdir(parents=True, exist_ok=True); file.write_text(text)
+        with mock.patch.dict(os.environ, {'X_BEARER_TOKEN': 'planted-6', 'TREG_API_KEY': 'planted-7', 'GITHUB_TOKEN': 'planted-8', 'LAST30DAYS_TRUST_PROJECT_CONFIG': '1'}):
+            out = self.call('run', 'x', '--lang', 'en', '--sources', ','.join(l30.NAMES))[1] + self.call('status')[1]
+        asked = {one['argv'][one['argv'].index('--search') + 1] for one in self.seen() if '--search' in one['argv']}
+        self.assertEqual(asked, set(l30.NAMES) - {'reddit', 'tiktok', 'instagram', 'x', 'amazon'})
+        self.assertEqual(out.count('| Needs a key | 0 | Not searched in this first version. To be supported once the encrypted key vault is live |'), 5)
         for one in self.seen():
             text = json.dumps(one)
-            for word in ('platform-key', 'container-key', 'users-model-key', 'cookie"', 'chrome'): self.assertNotIn(word, text)
-            self.assertEqual((one['env']['LAST30DAYS_ENGINE'], one['env']['FROM_BROWSER'], one['env']['LAST30DAYS_CONFIG_DIR']), ('python', 'off', ''))
-            self.assertIn('--no-browser-cookies', one['argv']); self.assertNotEqual(one['env']['HOME'], str(self.user))
-        self.assertTrue(any(one['env'].get('X_BEARER_TOKEN') == 'users-x-key-123' for one in self.seen()))
+            for word in ('planted', 'platform-key', 'container-key', 'chrome', '_API_KEY', '_TOKEN'): self.assertNotIn(word, text)
+            self.assertEqual([one['env'][k] for k in ('LAST30DAYS_ENGINE', 'FROM_BROWSER', 'LAST30DAYS_CONFIG_DIR', 'LAST30DAYS_TRUST_PROJECT_CONFIG')], ['python', 'off', '', '0'])
+            self.assertIn('--no-browser-cookies', one['argv']) if '--search' in one['argv'] else None
+            self.assertNotEqual(one['env']['HOME'], str(self.user))
+        self.assertNotIn('planted', out)
+        for file, text in planted.items(): self.assertEqual(file.read_text(), text)
+        for file in self.place.runs.rglob('*.json'): self.assertNotIn('planted', file.read_text())
 
-    def test_a_key_is_saved_privately_and_never_shown(self):
-        self.fake(tiktok={'items': [post(1)]})
-        code, out = self.call('key', 'SCRAPECREATORS_API_KEY', stdin='secret-key-987\n')
-        self.assertEqual(code, 0); self.assertEqual(self.place.keys.stat().st_mode & 0o777, 0o600)
-        out += self.call('status')[1] + self.call('run', 'x', '--sources', 'tiktok')[1] + self.finish()[1]
-        self.assertIn('| TikTok | Searched | 1 |', out); self.assertNotIn('secret-key-987', out)
-        self.call('key', 'SCRAPECREATORS_API_KEY', stdin=''); self.assertIn('Your keys: none', self.call('status')[1])
-        self.assertEqual(self.call('key', 'OPENAI_API_KEY', stdin='whatever-1')[0], 1)
+    def test_the_key_command_saves_and_repeats_nothing(self):
+        self.call('install'); before = sorted(self.temp.rglob('*'))
+        for argv in (['key', 'SCRAPECREATORS_API_KEY'], ['key'], ['key', 'X_BEARER_TOKEN', 'secret-key-987'], ['key', '--value=secret-key-987']):
+            code, out = self.call(*argv, stdin='secret-key-987\n')
+            self.assertEqual(code, 1); self.assertIn('Nothing was saved', out); self.assertIn('revoke', out); self.assertNotIn('secret-key-987', out)
+        self.assertEqual(sorted(self.temp.rglob('*')), before)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit): self.call('run', 'x', '--key', 'secret-key-987')
+        self.assertNotIn('secret-key-987', err.getvalue())
+
+    def test_the_guide_never_asks_for_a_key(self):
+        guide = (HERE.parent / 'SKILL.md').read_text()
+        self.assertIn('Never ask the user for an API key', guide); self.assertIn('revoke it at the provider', guide)
+        for word in ('l30.py key', 'their own key', 'SCRAPECREATORS', 'X_BEARER', 'TREG', 'visible in this chat'): self.assertNotIn(word, guide)
 
     def test_there_is_no_key_in_the_files(self):
         import re
