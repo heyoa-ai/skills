@@ -7,6 +7,7 @@ Short guides that let an everyday model make good things quickly. Each one sets 
 | [logo](logo/SKILL.md) | Three logo concepts on one sheet, with vector files | [logo-design-skill](https://github.com/kaankiziltug/logo-design-skill) by kaankiziltug |
 | [poster](poster/SKILL.md) | One poster as SVG and PNG | [antialgorithm](https://github.com/mankidev/antialgorithm) by mankidev |
 | [page](page/SKILL.md) | A one-page website | [Hallmark](https://github.com/Nutlope/hallmark) by its contributors |
+| [last30days](last30days/SKILL.md) | What people said about a topic in the last days, with a table of the sources that could and could not be read | [last30days](https://github.com/mvanhorn/last30days-skill) by mvanhorn, run unchanged at one checked version |
 
 The ideas in these guides come from the skills on the right. Use those when you want the full method: they go deeper and ask for more time.
 
