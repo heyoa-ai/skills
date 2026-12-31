@@ -197,6 +197,25 @@ class Install(Case):
             self.assertEqual(code, 0, out); self.assertIn('| YouTube | Not reachable | 0 |', out); self.assertIn('| Hacker News | Searched | 1 |', out)
 
 
+    def test_it_makes_room_when_it_was_put_where_the_skill_belongs(self):
+        """Seen on TEST: the assistant fetched this folder to skills/last30days, and the install moved the running script away."""
+        import subprocess
+        self.place.skill.mkdir(parents=True)
+        for name in ('SKILL.md', 'l30.py'): shutil.copy(HERE.parent / name, self.place.skill / name)
+        self.fake(hackernews={'items': [post(1)]})
+        code = ('import sys, pathlib; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]); import l30\n'
+                f'l30.PYTHON, l30.TREE, l30.ARCHIVE, l30.YTDLP, l30.YTDLP_SHA256 = {(l30.PYTHON, l30.TREE, l30.ARCHIVE, l30.YTDLP, l30.YTDLP_SHA256)!r}\n'
+                'sys.exit(l30.main(["run", "x", "--sources", "hackernews"]))')
+        for turn in ('installed', 'ready'):
+            done = subprocess.run([sys.executable, '-c', code, str(self.place.skill if turn == 'installed' else self.place.skills / 'last30days-heyoa')], capture_output=True, text=True, cwd=self.temp)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn(f'5.1.2 {turn}', done.stdout); self.assertIn('| Hacker News | Searched | 1 |', done.stdout)
+            self.assertIn(f'{self.place.skills}/last30days-heyoa/l30.py finish', done.stdout)
+        self.assertEqual(l30.tree(self.place.skill), l30.TREE)
+        self.assertEqual((self.place.skills / 'last30days-heyoa/l30.py').read_text(), (HERE.parent / 'l30.py').read_text())
+        self.assertEqual(self.call('rollback')[0], 0); self.assertFalse(self.place.skill.exists())
+
+
 class Research(Case):
     def test_each_kind_of_trouble_has_its_own_words(self):
         self.fake(hackernews={'items': [post(1)]}, v2ex={'state': 'rate-limited', 'detail': 'HTTP 429'},
